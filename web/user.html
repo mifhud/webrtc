@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Broadcast Viewer</title>
+<style>
+  :root {
+    --bg: #0a0b0d;
+    --surface: rgba(20,22,28,0.85);
+    --text: #e8eaef;
+    --text-muted: #7a8090;
+    --accent: #4f8cff;
+    --green: #34d399;
+    --yellow: #fbbf24;
+    --red: #f87171;
+    --radius: 8px;
+    --font-body: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    --font-mono: 'SF Mono', Menlo, Monaco, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-body);
+    overflow: hidden;
+  }
+
+  .container {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+    display: none;
+  }
+
+  video.active {
+    display: block;
+  }
+
+  .overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.75rem;
+    pointer-events: none;
+    transition: opacity 0.35s ease;
+  }
+
+  .overlay.hidden {
+    opacity: 0;
+  }
+
+  .spinner {
+    width: 36px;
+    height: 36px;
+    border: 3px solid rgba(79,140,255,0.2);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+
+  .overlay-text {
+    font-size: 1rem;
+    font-weight: 500;
+    color: var(--text);
+    letter-spacing: 0.01em;
+  }
+
+  .overlay-sub {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    max-width: 280px;
+    text-align: center;
+    line-height: 1.4;
+  }
+
+  .bottom-bar {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.6rem 1rem;
+    background: linear-gradient(to top, rgba(0,0,0,0.65), transparent);
+    opacity: 0;
+    transition: opacity 0.3s ease;
+    pointer-events: none;
+  }
+
+  .container:hover .bottom-bar,
+  .container.active .bottom-bar {
+    opacity: 1;
+  }
+
+  .conn-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    background: var(--surface);
+    padding: 0.3rem 0.6rem;
+    border-radius: var(--radius);
+    border: 1px solid rgba(255,255,255,0.06);
+    backdrop-filter: blur(6px);
+  }
+
+  .conn-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    transition: background 0.3s ease, box-shadow 0.3s ease;
+  }
+
+  .conn-dot.connecting {
+    background: var(--yellow);
+    box-shadow: 0 0 6px rgba(251,191,36,0.5);
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+
+  .conn-dot.connected {
+    background: var(--green);
+    box-shadow: 0 0 6px rgba(52,211,153,0.45);
+  }
+
+  .conn-dot.disconnected {
+    background: var(--red);
+    box-shadow: 0 0 6px rgba(248,113,113,0.45);
+  }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+
+  .res-info {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    background: var(--surface);
+    padding: 0.3rem 0.6rem;
+    border-radius: var(--radius);
+    border: 1px solid rgba(255,255,255,0.06);
+    backdrop-filter: blur(6px);
+  }
+
+  @media (max-width: 480px) {
+    .bottom-bar { padding: 0.5rem 0.75rem; }
+    .overlay-text { font-size: 0.9rem; }
+  }
+</style>
+</head>
+<body>
+
+<div class="container" id="container">
+  <video id="player" autoplay playsinline muted></video>
+
+  <div class="overlay" id="overlay">
+    <div class="spinner" id="spinner"></div>
+    <div class="overlay-text" id="overlayText">Connecting…</div>
+    <div class="overlay-sub" id="overlaySub"></div>
+  </div>
+
+  <div class="bottom-bar" id="bottomBar">
+    <div class="conn-state">
+      <span class="conn-dot connecting" id="connDot"></span>
+      <span id="connLabel">Connecting</span>
+    </div>
+    <div class="res-info" id="resInfo" style="display:none">—</div>
+  </div>
+</div>
+
+<script>
+(function() {
+  const player = document.getElementById('player');
+  const container = document.getElementById('container');
+  const overlay = document.getElementById('overlay');
+  const spinner = document.getElementById('spinner');
+  const overlayText = document.getElementById('overlayText');
+  const overlaySub = document.getElementById('overlaySub');
+  const connDot = document.getElementById('connDot');
+  const connLabel = document.getElementById('connLabel');
+  const resInfo = document.getElementById('resInfo');
+
+  let pc = null;
+  let retryTimer = null;
+  let isCleaningUp = false;
+
+  function setOverlay(state, sub) {
+    if (state === 'connected') {
+      overlay.classList.add('hidden');
+      spinner.style.display = 'none';
+      return;
+    }
+    overlay.classList.remove('hidden');
+    spinner.style.display = 'block';
+    if (state === 'connecting') {
+      overlayText.textContent = 'Connecting…';
+    } else if (state === 'disconnected') {
+      overlayText.textContent = 'Disconnected';
+    } else if (state === 'failed') {
+      overlayText.textContent = 'Connection failed';
+    }
+    overlaySub.textContent = sub || '';
+  }
+
+  function setConnState(state) {
+    connDot.className = 'conn-dot';
+    if (state === 'connecting') {
+      connDot.classList.add('connecting');
+      connLabel.textContent = 'Connecting';
+    } else if (state === 'connected') {
+      connDot.classList.add('connected');
+      connLabel.textContent = 'Connected';
+    } else if (state === 'disconnected') {
+      connDot.classList.add('disconnected');
+      connLabel.textContent = 'Disconnected';
+    } else if (state === 'failed') {
+      connDot.classList.add('disconnected');
+      connLabel.textContent = 'Failed';
+    }
+  }
+
+  function updateResInfo() {
+    if (player.videoWidth && player.videoHeight) {
+      resInfo.textContent = player.videoWidth + '×' + player.videoHeight;
+      resInfo.style.display = 'block';
+    } else {
+      resInfo.style.display = 'none';
+    }
+  }
+
+  function cleanup() {
+    if (isCleaningUp) return;
+    isCleaningUp = true;
+
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+
+    if (pc) {
+      try { pc.close(); } catch (e) {}
+      pc = null;
+    }
+
+    player.srcObject = null;
+    player.classList.remove('active');
+    container.classList.remove('active');
+    isCleaningUp = false;
+  }
+
+  async function connect() {
+    cleanup();
+
+    setOverlay('connecting', '');
+    setConnState('connecting');
+
+    pc = new RTCPeerConnection({
+      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+    });
+
+    // Add transceivers for receive-only video and audio
+    pc.addTransceiver('video', { direction: 'recvonly' });
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+
+    pc.ontrack = (event) => {
+      const stream = event.streams[0] || new MediaStream([event.track]);
+      if (!player.srcObject) {
+        player.srcObject = stream;
+      } else {
+        player.srcObject.addTrack(event.track);
+      }
+      player.classList.add('active');
+      container.classList.add('active');
+      setOverlay('connected');
+      setConnState('connected');
+      updateResInfo();
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      const state = pc.iceConnectionState;
+      if (state === 'connected' || state === 'completed') {
+        setOverlay('connected');
+        setConnState('connected');
+        updateResInfo();
+      } else if (state === 'disconnected') {
+        setOverlay('disconnected', 'Reconnecting in 2s…');
+        setConnState('disconnected');
+        scheduleRetry();
+      } else if (state === 'failed') {
+        setOverlay('failed', 'Retrying in 2s…');
+        setConnState('failed');
+        scheduleRetry();
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      const state = pc.connectionState;
+      if (state === 'connected') {
+        setOverlay('connected');
+        setConnState('connected');
+      } else if (state === 'disconnected' || state === 'failed' || state === 'closed') {
+        if (!retryTimer) {
+          setOverlay('disconnected', 'Reconnecting in 2s…');
+          setConnState('disconnected');
+          scheduleRetry();
+        }
+      }
+    };
+
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      // Wait for ICE gathering to complete (or timeout after 3s)
+      await waitForIceGathering(pc, 3000);
+
+      const offerSdp = pc.localDescription.sdp;
+      const r = await fetch('/offer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sdp: offerSdp })
+      });
+
+      if (!r.ok) {
+        throw new Error('Signaling server returned ' + r.status);
+      }
+
+      const data = await r.json();
+      if (!data.sdp) {
+        throw new Error('No SDP in answer');
+      }
+
+      await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: data.sdp }));
+    } catch (e) {
+      console.error('WebRTC setup error:', e);
+      setOverlay('failed', e.message);
+      setConnState('failed');
+      scheduleRetry();
+    }
+  }
+
+  function waitForIceGathering(peer, timeoutMs) {
+    return new Promise((resolve) => {
+      if (peer.iceGatheringState === 'complete') {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => resolve(), timeoutMs);
+      peer.addEventListener('icegatheringstatechange', function handler() {
+        if (peer.iceGatheringState === 'complete') {
+          clearTimeout(timer);
+          peer.removeEventListener('icegatheringstatechange', handler);
+          resolve();
+        }
+      });
+    });
+  }
+
+  function scheduleRetry() {
+    if (retryTimer) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, 2000);
+  }
+
+  // Update resolution info when video metadata loads
+  player.addEventListener('loadedmetadata', updateResInfo);
+  player.addEventListener('resize', updateResInfo);
+
+  // Start
+  connect();
+})();
+</script>
+</body>
+</html>
