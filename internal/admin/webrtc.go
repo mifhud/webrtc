@@ -3,6 +3,7 @@ package admin
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
@@ -32,7 +33,7 @@ func GetOrCreateTracks() (*webrtc.TrackLocalStaticSample, *webrtc.TrackLocalStat
 			webrtc.RTPCodecCapability{
 				MimeType:  webrtc.MimeTypeH264,
 				ClockRate: 90000,
-				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+				SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f",
 			},
 			"video",
 			"video",
@@ -71,7 +72,7 @@ var (
 
 // CreatePeerConnection creates a new PeerConnection with the global tracks
 // added, sets the remote description (offer), creates an answer, and
-// sets the local description.
+// sets the local description. Waits for ICE gathering to complete.
 func CreatePeerConnection(sessionID string, offer webrtc.SessionDescription) (*webrtc.SessionDescription, error) {
 	videoTrack, audioTrack, err := GetOrCreateTracks()
 	if err != nil {
@@ -118,6 +119,17 @@ func CreatePeerConnection(sessionID string, offer webrtc.SessionDescription) (*w
 		return nil, fmt.Errorf("set local description: %w", err)
 	}
 
+	// Wait for ICE gathering to complete so the answer includes candidates.
+	gatherComplete := webrtc.GatheringCompletePromise(pc)
+	select {
+	case <-gatherComplete:
+	case <-time.After(5 * time.Second):
+		// Continue with whatever candidates we have.
+	}
+
+	// Get the updated local description with gathered candidates.
+	answerWithCandidates := *pc.LocalDescription()
+
 	// Store session
 	sessionsMu.Lock()
 	if old, ok := sessions[sessionID]; ok {
@@ -126,7 +138,7 @@ func CreatePeerConnection(sessionID string, offer webrtc.SessionDescription) (*w
 	sessions[sessionID] = &peerConnectionSession{pc: pc}
 	sessionsMu.Unlock()
 
-	return &answer, nil
+	return &answerWithCandidates, nil
 }
 
 // WriteSample writes a media sample to the appropriate global track.

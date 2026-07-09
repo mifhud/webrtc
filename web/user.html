@@ -210,6 +210,7 @@
   const resInfo = document.getElementById('resInfo');
 
   let pc = null;
+  window._pc = null; // debug: expose for DevTools
   let retryTimer = null;
   let isCleaningUp = false;
 
@@ -286,6 +287,7 @@
     pc = new RTCPeerConnection({
       iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
     });
+    window._pc = pc; // debug
 
     // Add transceivers for receive-only video and audio
     pc.addTransceiver('video', { direction: 'recvonly' });

@@ -21,17 +21,22 @@ const (
 )
 
 // Bridge handles forwarding RTP packets to WebRTC tracks,
-// with FU-A reassembly for H.264 and keyframe-aware bridging.
+// with FU-A reassembly, access-unit grouping, and keyframe-aware bridging.
 type Bridge struct {
 	videoTrack *webrtc.TrackLocalStaticSample
 	audioTrack *webrtc.TrackLocalStaticSample
 	sub        *RTPSubscriber
 
 	// FU-A reassembly state
-	fuaBuffer    []byte
-	fuaSeqStart  uint16
+	fuaBuffer     []byte
+	fuaSeqStart   uint16
 	fuaCollecting bool
-	fuaMu        sync.Mutex
+	fuaMu         sync.Mutex
+
+	// Access unit accumulation: groups NALs belonging to the same video frame.
+	// Flushed when RTP timestamp changes or marker bit is set.
+	auBuffer    []byte
+	auTimestamp uint32
 
 	// Keyframe tracking
 	seenKeyframe bool
@@ -95,27 +100,54 @@ func (b *Bridge) handleVideo(pkt *RTPPacket) {
 		// STAP-A aggregation — can unpack but for now skip
 		return
 
-	case nalType == NALTypeIDR:
-		b.seenKeyframe = true
-		fallthrough
-
 	default:
-		// Single NAL unit packet
-		if !b.seenKeyframe {
-			return // Don't send until we see a keyframe
+		// Single NAL unit packet.
+		// Allow SPS, PPS, and IDR through even before keyframe; other types need keyframe.
+		if !b.seenKeyframe && nalType != NALTypeIDR && nalType != NALTypeSPS && nalType != NALTypePPS {
+			return
+		}
+		if nalType == NALTypeIDR {
+			b.seenKeyframe = true
 		}
 
-		// Write with Annex B start code
-		nalData := make([]byte, 0, 4+len(pkt.Payload))
-		nalData = append(nalData, []byte{0x00, 0x00, 0x00, 0x01}...)
-		nalData = append(nalData, pkt.Payload...)
-
-		dur := b.calcVideoDuration(pkt.TS)
-		b.videoTrack.WriteSample(media.Sample{
-			Data:     nalData,
-			Duration: dur,
-		})
+		// Access unit accumulation: flush if timestamp changed.
+		b.accumulateNAL(pkt.Payload, pkt.TS, pkt.Marker)
 	}
+}
+
+// accumulateNAL appends a NAL unit (without start code) to the current access
+// unit buffer. If the RTP timestamp has changed, the previous access unit is
+// flushed first. The access unit is also flushed when marker is set.
+func (b *Bridge) accumulateNAL(nalPayload []byte, ts uint32, marker bool) {
+	// If timestamp changed from the current access unit, flush the previous one.
+	if len(b.auBuffer) > 0 && ts != b.auTimestamp {
+		b.flushAccessUnit()
+	}
+
+	// Append NAL with Annex B start code.
+	b.auBuffer = append(b.auBuffer, []byte{0x00, 0x00, 0x00, 0x01}...)
+	b.auBuffer = append(b.auBuffer, nalPayload...)
+	b.auTimestamp = ts
+
+	// Flush on marker (end of access unit) or if buffer gets too large.
+	if marker || len(b.auBuffer) > 512*1024 {
+		b.flushAccessUnit()
+	}
+}
+
+// flushAccessUnit writes the accumulated access unit as a single WebRTC sample.
+func (b *Bridge) flushAccessUnit() {
+	if len(b.auBuffer) == 0 {
+		return
+	}
+	dur := b.calcVideoDuration(b.auTimestamp)
+	auCopy := make([]byte, len(b.auBuffer))
+	copy(auCopy, b.auBuffer)
+	b.videoTrack.WriteSample(media.Sample{
+		Data:     auCopy,
+		Duration: dur,
+	})
+	b.auBuffer = b.auBuffer[:0]
 }
 
 func (b *Bridge) handleFUA(pkt *RTPPacket) {
@@ -156,8 +188,8 @@ func (b *Bridge) handleFUA(pkt *RTPPacket) {
 		b.fuaSeqStart = pkt.Seq
 
 		if endBit == 1 {
-			// End of FU-A — reconstruct and write
-			if !b.seenKeyframe && nalTypeFU != NALTypeIDR {
+			// End of FU-A — reconstruct and accumulate.
+			if !b.seenKeyframe && nalTypeFU != NALTypeIDR && nalTypeFU != NALTypeSPS && nalTypeFU != NALTypePPS {
 				b.fuaCollecting = false
 				b.fuaBuffer = b.fuaBuffer[:0]
 				return
@@ -166,16 +198,8 @@ func (b *Bridge) handleFUA(pkt *RTPPacket) {
 				b.seenKeyframe = true
 			}
 
-			// Write with Annex B start code
-			nalData := make([]byte, 0, 4+len(b.fuaBuffer))
-			nalData = append(nalData, []byte{0x00, 0x00, 0x00, 0x01}...)
-			nalData = append(nalData, b.fuaBuffer...)
-
-			dur := b.calcVideoDuration(pkt.TS)
-			b.videoTrack.WriteSample(media.Sample{
-				Data:     nalData,
-				Duration: dur,
-			})
+			// Accumulate reconstructed NAL into the access unit.
+			b.accumulateNAL(b.fuaBuffer, pkt.TS, pkt.Marker)
 			b.fuaCollecting = false
 			b.fuaBuffer = b.fuaBuffer[:0]
 		}
@@ -231,6 +255,8 @@ var ResetBridgeState = func(b *Bridge) {
 	defer b.fuaMu.Unlock()
 	b.fuaBuffer = b.fuaBuffer[:0]
 	b.fuaCollecting = false
+	b.auBuffer = b.auBuffer[:0]
+	b.auTimestamp = 0
 	b.seenKeyframe = false
 	b.lastVideoTS = 0
 	b.lastAudioTS = 0

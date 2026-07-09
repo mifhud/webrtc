@@ -199,10 +199,15 @@ func (d *Demuxer) readSamples(doneCh <-chan struct{}, codec string, extraArgs []
 			}
 
 			var pts uint32
+			var ptsAssigned bool // tracks whether first frame PTS has been emitted
 			reader := bufio.NewReaderSize(stdout, 256*1024)
 			// Buffer for accumulating H.264 data across reads.
 			buf := make([]byte, 0, 512*1024)
 			readBuf := make([]byte, 64*1024)
+
+			// Access unit accumulator: groups NAL units belonging to the same video frame.
+			var accessUnit []byte
+			var hasVCL bool // true if current access unit already contains a VCL NAL
 
 			streamDone := false
 			for !streamDone {
@@ -242,29 +247,65 @@ func (d *Demuxer) readSamples(doneCh <-chan struct{}, codec string, extraArgs []
 							buf = buf[nalStart:]
 							continue
 						}
+						// Determine NAL unit type from header byte (after 4-byte start code).
+						var nalType byte
+						if len(buf) > 4 {
+							nalType = buf[4] & 0x1F
+						}
+						// VCL NAL units are types 1-5 (non-IDR slices + IDR).
+						isVCL := nalType >= 1 && nalType <= 5
+
 						// Find the next start code.
 						nextStart := findH264StartCode(buf[4:])
 						if nextStart < 0 {
 							// No next start code found yet; might need more data.
-							// If buffer is getting large, flush what we have as a single sample.
+							// If buffer is getting large, flush what we have.
 							if len(buf) > 256*1024 {
-								sample := make([]byte, len(buf))
-								copy(sample, buf)
-								ch <- MediaSample{Data: sample, PTS: pts}
-								pts += sampleDuration
+								accessUnit = append(accessUnit, buf...)
 								buf = buf[:0]
+								if !ptsAssigned {
+									// Emit accumulated access unit as one frame.
+									au := make([]byte, len(accessUnit))
+									copy(au, accessUnit)
+									ch <- MediaSample{Data: au, PTS: pts}
+									pts += sampleDuration
+									ptsAssigned = true
+								} else {
+									// Flush with current PTS (no increment — partial frame).
+									au := make([]byte, len(accessUnit))
+									copy(au, accessUnit)
+									ch <- MediaSample{Data: au, PTS: pts}
+								}
+								accessUnit = accessUnit[:0]
+								hasVCL = false
 							}
 							break
 						}
 						nextStart += 4 // adjust for the slice offset
 						nalLen := nextStart
 
-						sample := make([]byte, nalLen)
-						copy(sample, buf[:nalLen])
-						ch <- MediaSample{Data: sample, PTS: pts}
-						pts += sampleDuration
+						nalData := make([]byte, nalLen)
+						copy(nalData, buf[:nalLen])
 
-						// Remove processed data, keep the start code at beginning.
+						// If this is a VCL NAL and we already have VCL data in the
+						// accumulator, flush the accumulated access unit as a complete frame.
+						if isVCL && hasVCL {
+							au := make([]byte, len(accessUnit))
+							copy(au, accessUnit)
+							ch <- MediaSample{Data: au, PTS: pts}
+							pts += sampleDuration
+							ptsAssigned = true
+							accessUnit = accessUnit[:0]
+							hasVCL = false
+						}
+
+						// Append NAL to current access unit.
+						if isVCL {
+							hasVCL = true
+						}
+						accessUnit = append(accessUnit, nalData...)
+
+						// Remove processed data.
 						buf = buf[nalLen:]
 					} else {
 						// AAC ADTS: frame header is 7 bytes, length in header.
@@ -300,11 +341,15 @@ func (d *Demuxer) readSamples(doneCh <-chan struct{}, codec string, extraArgs []
 				}
 			}
 
-			// Flush remaining buffer.
+			// Flush remaining data: append any leftover buffer to the access unit
+			// accumulator and emit the final access unit.
 			if len(buf) > 0 {
-				sample := make([]byte, len(buf))
-				copy(sample, buf)
-				ch <- MediaSample{Data: sample, PTS: pts}
+				accessUnit = append(accessUnit, buf...)
+			}
+			if len(accessUnit) > 0 {
+				au := make([]byte, len(accessUnit))
+				copy(au, accessUnit)
+				ch <- MediaSample{Data: au, PTS: pts}
 			}
 
 			cmd.Wait()

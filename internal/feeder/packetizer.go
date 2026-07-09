@@ -31,7 +31,7 @@ func NewPacketizer(pt uint8, ssrc uint32) *Packetizer {
 
 // PacketizeH264 takes one or more NAL units (AnnexB format with start codes)
 // and returns RTP packets. Handles single-NAL and FU-A fragmentation.
-func (p *Packetizer) PacketizeH264(sample []byte, timestamp uint32, marker bool) [][]byte {
+func (p *Packetizer) PacketizeH264(sample []byte, timestamp uint32, _ bool) [][]byte {
 	// Parse NAL units from AnnexB byte stream.
 	nalUnits := parseNALUs(sample)
 	if len(nalUnits) == 0 {
@@ -40,10 +40,11 @@ func (p *Packetizer) PacketizeH264(sample []byte, timestamp uint32, marker bool)
 
 	var packets [][]byte
 
-	for _, nal := range nalUnits {
+	for i, nal := range nalUnits {
+		isLastNAL := i == len(nalUnits)-1
 		if len(nal) <= mtuSize {
-			// Single NAL unit packet.
-			pkt := p.buildSingleNAL(nal, timestamp, marker)
+			// Single NAL unit packet. Marker only on the last NAL of the frame.
+			pkt := p.buildSingleNAL(nal, timestamp, isLastNAL)
 			packets = append(packets, pkt)
 			continue
 		}
@@ -54,11 +55,11 @@ func (p *Packetizer) PacketizeH264(sample []byte, timestamp uint32, marker bool)
 		nalType := nalHeader & 0x1F
 
 		fragments := splitIntoFragments(nalData, mtuSize-2) // 2 bytes for FU indicator + FU header
-		for i, frag := range fragments {
-			isStart := i == 0
-			isEnd := i == len(fragments)-1
+		for j, frag := range fragments {
+			isStart := j == 0
+			isEnd := j == len(fragments)-1
 
-			pkt := p.buildFUA(nalType, nalHeader, frag, timestamp, isStart, isEnd, marker && isEnd)
+			pkt := p.buildFUA(nalType, nalHeader, frag, timestamp, isStart, isEnd, isLastNAL && isEnd)
 			packets = append(packets, pkt)
 		}
 	}
