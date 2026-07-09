@@ -18,7 +18,8 @@ type subKey struct {
 // Subscriber represents a single RTP forwarding destination.
 type Subscriber struct {
 	Addr *net.UDPAddr
-	Pkts chan []byte // buffered channel of raw RTP packets
+	Conn *net.UDPConn // persistent connection for forwarding
+	Pkts chan []byte  // buffered channel of raw RTP packets
 	Done chan struct{}
 }
 
@@ -95,6 +96,9 @@ func (s *SBServer) Shutdown() {
 	s.mu.Lock()
 	for _, sub := range s.subscribers {
 		close(sub.Done)
+		if sub.Conn != nil {
+			sub.Conn.Close()
+		}
 	}
 	s.subscribers = nil
 	s.mu.Unlock()
@@ -180,6 +184,15 @@ func (s *SBServer) Subscribe(ssrc uint32, destAddr *net.UDPAddr) {
 		Pkts: make(chan []byte, 256),
 		Done: make(chan struct{}),
 	}
+
+	// Establish a persistent UDP connection for forwarding to this subscriber.
+	conn, err := net.DialUDP("udp", nil, destAddr)
+	if err != nil {
+		s.mu.Unlock()
+		return // silently skip if we can't dial
+	}
+	sub.Conn = conn
+
 	s.subscribers[key] = sub
 
 	sess := s.streams[ssrc]
@@ -209,6 +222,10 @@ func (s *SBServer) Unsubscribe(ssrc uint32, destAddr *net.UDPAddr) {
 	if ok {
 		delete(s.subscribers, key)
 		close(sub.Done)
+		// Close the persistent connection.
+		if sub.Conn != nil {
+			sub.Conn.Close()
+		}
 	}
 	s.mu.Unlock()
 
@@ -223,7 +240,7 @@ func (s *SBServer) Unsubscribe(ssrc uint32, destAddr *net.UDPAddr) {
 }
 
 // forwardLoop reads packets from the subscriber's channel and writes them
-// to the subscriber's UDP address.
+// to the subscriber's UDP address via the persistent connection.
 func (s *SBServer) forwardLoop(sub *Subscriber) {
 	defer s.wg.Done()
 	for {
@@ -234,9 +251,11 @@ func (s *SBServer) forwardLoop(sub *Subscriber) {
 			if !ok {
 				return
 			}
-			if _, err := WriteUDP(sub.Addr, pkt); err != nil {
-				// Destination unreachable — silently drop.
-				continue
+			if sub.Conn != nil {
+				if _, err := sub.Conn.Write(pkt); err != nil {
+					// Destination unreachable — silently drop.
+					continue
+				}
 			}
 		}
 	}

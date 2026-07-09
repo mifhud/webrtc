@@ -217,12 +217,21 @@ func (b *Bridge) handleAudio(pkt *RTPPacket) {
 
 // calcVideoDuration returns the duration since the last video frame.
 // Uses the RTP timestamp (90kHz clock for H.264).
+// Detects PTS wrap-around (e.g. feeder loop) and falls back to a default duration.
 func (b *Bridge) calcVideoDuration(ts uint32) time.Duration {
 	if b.lastVideoTS == 0 {
 		b.lastVideoTS = ts
 		return time.Second / 30 // default 30fps on first frame
 	}
 	delta := ts - b.lastVideoTS
+	// Detect unreasonable delta: more than 5 seconds worth of ticks at 90kHz
+	// indicates a PTS reset (feeder loop or source switch).
+	if delta > 450000 {
+		// Treat as a fresh stream: reset timestamps and keyframe flag.
+		b.lastVideoTS = ts
+		b.seenKeyframe = false
+		return time.Second / 30
+	}
 	b.lastVideoTS = ts
 	return time.Duration(delta) * time.Second / 90000
 }
@@ -240,13 +249,22 @@ func (b *Bridge) calcAudioDuration(ts uint32) time.Duration {
 }
 
 // isSequential checks if the current sequence number follows the previous one,
-// accounting for 16-bit wrap-around.
+// accounting for 16-bit wrap-around and feeder loop resets.
 func isSequential(prev, curr uint16, hasData bool) bool {
 	if !hasData {
 		return true
 	}
 	diff := int16(curr - prev)
-	return diff > 0 && diff <= 100 // Allow some reordering but not too far
+	// Normal sequential: diff is a small positive number (1 to 100, allowing reordering).
+	// Large negative diff (> -1000) means the feeder looped and reset sequences;
+	// treat this as a valid reset, not packet loss.
+	if diff > 0 && diff <= 100 {
+		return true
+	}
+	if diff < -1000 {
+		return true // sequence reset (feeder loop or source switch)
+	}
+	return false
 }
 
 // ResetBridgeState clears the bridge state (FU-A buffer, keyframe flag, timestamps).
